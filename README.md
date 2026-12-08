@@ -19,7 +19,7 @@ XCHANGE runs a currency-exchange shop. Staff serve customers at a counter (the d
 | `docs/design/blueprint/` | The per-area blueprints (rates, pricing formula, queue, booking, roles and branches, verification, …). |
 | `docs/design/xchange-system-blueprint-v3.html` | The owner's System Blueprint v3, kept as the owner sent it. `xchange-system-blueprint-v3.md` next to it says what it covers. |
 | `docs/blueprint/` | Older reference material: the v2 data model, the V9 RBAC and the V9–v3 comparison. |
-| `scripts/` | Repo checks used by CI (formatting of included tests, migration slots). |
+| `scripts/` | Repo checks: formatting of included tests (run by the CI fmt check) and migration slots (run by authors). |
 
 ## Development principle: users set the values
 
@@ -291,14 +291,14 @@ More screens, from the test host, are in `qa/e2e/README.md`.
 
 ### API
 
-Most API tests need a real PostgreSQL and do not skip without one. Give them an empty database whose name ends in `_test` (CI uses `xchange_test`); each test makes its own schema or database inside it and removes it afterwards.
+Most API tests need a real PostgreSQL and do not skip without one. Give them an empty database whose name ends in `_test` (e.g. `xchange_test`); each test makes its own schema or database inside it and removes it afterwards.
 
 ```bash
 createdb -h localhost "${XC_DB}_test"
 export TEST_DATABASE_URL="postgres://$USER@localhost:5432/${XC_DB}_test"
 ```
 
-Run them with nextest, the way CI does:
+Run them with nextest:
 
 ```bash
 cd api && cargo nextest run -p xchange -E 'test(/pricing_formula/)'
@@ -308,7 +308,7 @@ On 2026-11-20 this ran 34 tests, all passed (`Summary … 34 tests run: 34 passe
 
 `cargo test` with more than one thread gives false failures. `RoleGrants::install` (`crates/xc-auth/src/domain/access/role_grants.rs`) replaces a process-global snapshot, and about 20 test files call it. Under `cargo test`, the tests of one binary share a process, so one test's snapshot leaks into another test's requests (e.g. `roleNotAllowedHere` in `pricing_formula_save_command_test` next to `pricing_formula_save_permission_test`, #564 issuecomment-6538838105). nextest runs each test in its own process. If you must use `cargo test`, add `-- --test-threads=1`.
 
-A pull request's own CI runs guards, not tests (`.github/scripts/api-ci-plan.sh`). A push to `main` tests the packages the change touches and their dependents (`.github/scripts/api-test-plan.sh`; the whole workspace when the change cannot be mapped). A batch PR whose branch is `batch/merge-*` runs the full suite.
+CI runs no tests (owner 2026-12-08). The `api`, `app` and `web` jobs run format checks only, and `supply-chain.yml` runs a weekly dependency CVE scan. The author runs clippy, the affected tests with nextest (guard tests included) and, for a PR that adds a migration, `bash .github/scripts/migration-order.sh origin/main HEAD` on their own machine, and lists the commands with their exit codes in the PR body's `## Tests run` block.
 
 ### Web
 

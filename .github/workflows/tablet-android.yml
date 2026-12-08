@@ -1,4 +1,5 @@
-# Android build and unit tests for the branch tablet wrapper (kiosk-shared-phone §7.11, TW-3).
+# Android release build for the branch tablet wrapper (kiosk-shared-phone §7.11, TW-3), run by hand.
+# Unit tests run on the author's machine, not in CI (owner 2026-12-08: "ดังนั้นควร ตัด test ออกจาก ci ทั้งหมด").
 # Release signing on workflow_dispatch uses ALL FOUR repository secrets (set all four or none):
 #   XCHANGE_ANDROID_KEYSTORE_BASE64   the .jks keystore, base64
 #   XCHANGE_ANDROID_KEYSTORE_PASSWORD
@@ -9,23 +10,10 @@ name: tablet-android
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - 'tablet/**'
-      - '.github/workflows/tablet-android.yml'
 
-# Merge-turn gate (ci:go): owner 2026-11-21 "ปรับการรัน ci เฉพาะ merge เข้า main พอ" ("เพราะมันรันมากไป").
-# A PR in 108-Plaza/xchange WITHOUT the `ci:go` label gets its own `pr-wait-<number>` concurrency group
-# (cancel-in-progress) and every heavy job FAILS at its first step "Wait for merge turn (ci:go)"
-# in seconds -- it fails rather than skips, because a skipped required check counts as passing.
-# A PR WITH `ci:go` runs the full CI in the shared `pr` group, never cancelled. Push to main,
-# workflow_dispatch and schedules are unchanged. The repository check keeps mirrors/forks (whose
-# authors cannot add labels) on full CI. Merge turn: (1) add `ci:go` to ONE PR; (2) `gh pr
-# update-branch` or close+reopen (a re-run does not see a label added later); (3) merge;
-# (4) on FAIL remove `ci:go`.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && (github.event_name == 'pull_request' && github.repository == '108-Plaza/xchange' && !contains(github.event.pull_request.labels.*.name, 'ci:go') && format('tablet-android-pr-wait-{0}', github.event.pull_request.number) || 'tablet-android-pr') || format('tablet-android-{0}-{1}', github.ref, github.sha) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.repository == '108-Plaza/xchange' && !contains(github.event.pull_request.labels.*.name, 'ci:go') }}
+  group: tablet-android-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -36,16 +24,6 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, mac-studio]
     timeout-minutes: 30
     steps:
-      - name: Wait for merge turn (ci:go)
-        if: ${{ github.event_name == 'pull_request' && github.repository == '108-Plaza/xchange' && !contains(github.event.pull_request.labels.*.name, 'ci:go') }}
-        run: |
-          echo "::error::Not this PR's merge turn yet - add the ci:go label, then update-branch (or close+reopen) to run CI"
-          exit 1
-
-      - name: Refuse to report green when the run was cancelled
-        if: cancelled()
-        run: exit 1
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -68,13 +46,8 @@ jobs:
           echo "::error::No Android SDK found on runner ${RUNNER_NAME} — need a directory containing platform-tools. Searched: ANDROID_HOME=${ANDROID_HOME:-<unset>}, ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-<unset>}, $HOME/Library/Android/sdk, /Users/yuth/Library/Android/sdk"
           exit 1
 
-      - name: Test and assemble debug APK
-        working-directory: tablet/android
-        run: ./gradlew test :app:assembleDebug
-
       - name: Release signing (all four secrets or none)
         id: signing
-        if: ${{ github.event_name == 'workflow_dispatch' }}
         env:
           KEYSTORE_BASE64: ${{ secrets.XCHANGE_ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.XCHANGE_ANDROID_KEYSTORE_PASSWORD }}
@@ -111,12 +84,10 @@ jobs:
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
       - name: Assemble release APK
-        if: ${{ github.event_name == 'workflow_dispatch' }}
         working-directory: tablet/android
         run: ./gradlew :app:assembleRelease
 
       - name: Upload release APK
-        if: ${{ github.event_name == 'workflow_dispatch' }}
         uses: actions/upload-artifact@v4
         with:
           name: xchange-tablet-apk
