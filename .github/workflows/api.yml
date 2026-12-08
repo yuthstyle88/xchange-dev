@@ -1,54 +1,479 @@
 name: api
 
-# Format check only.
-# CI runs no tests (owner 2026-12-08: "ดังนั้นควร ตัด test ออกจาก ci ทั้งหมด" · "ทุก repos").
-# clippy, cargo nextest, guard tests, migration-order, the web form helper checks, the dependency
-# policy, device-agent tests and the .github/scripts self-tests run once, on the author's machine,
-# and the PR body carries them in a `## Tests run` block.
-# The job name `api` is a required check of main's branch protection; keep it.
-
 on:
   pull_request:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      packages:
+        description: "Space-separated Rust package names to build and test (empty = full plan)"
+        required: false
+        default: ""
+        type: string
+      filter:
+        description: "cargo-nextest filterset expression (-E '<filter>') for attempt 1"
+        required: false
+        default: ""
+        type: string
+  schedule:
+    - cron: "0 20 * * *"
 
+
+# Merge-turn gate (ci:go): owner 2026-11-21 "ปรับการรัน ci เฉพาะ merge เข้า main พอ" ("เพราะมันรันมากไป").
+# A PR in 108-Plaza/xchange WITHOUT the `ci:go` label gets its own `pr-wait-<number>` concurrency group
+# (cancel-in-progress) and every heavy job FAILS at its first step "Wait for merge turn (ci:go)"
+# in seconds -- it fails rather than skips, because a skipped required check counts as passing.
+# A PR WITH `ci:go` runs the full CI in the shared `pr` group, never cancelled. Push to main,
+# workflow_dispatch and schedules are unchanged. The repository check keeps mirrors/forks (whose
+# authors cannot add labels) on full CI. Merge turn: (1) add `ci:go` to ONE PR; (2) `gh pr
+# update-branch` or close+reopen (a re-run does not see a label added later); (3) merge;
+# (4) on FAIL remove `ci:go`.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('api-pr-{0}', github.event.pull_request.number) || format('api-{0}-{1}', github.ref, github.sha) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.event_name == 'pull_request' && (github.event_name == 'pull_request' && github.repository == '108-Plaza/xchange' && !contains(github.event.pull_request.labels.*.name, 'ci:go') && format('api-pr-wait-{0}', github.event.pull_request.number) || 'api-pr') || (github.ref == 'refs/heads/main' && 'api-main') || format('api-{0}-{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.repository == '108-Plaza/xchange' && !contains(github.event.pull_request.labels.*.name, 'ci:go') }}
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
-  api:
-    name: api
+  # A light job decides whether the api needs building, so a PR that does not touch api/, web/
+  # or the shared CI files (for example a docs-only PR) never waits for a Linux runner and never
+  # starts the postgres service (owner 2026-10-09; doc PR 565 waited 5 min for a Dell runner and
+  # started postgres only to skip every step). The decision is the same should-build.sh as before.
+  # The heavy `api` job is skipped at job level; a skipped job reports success for the required
+  # `api` check. A cancelled run reports `api` as cancelled, not skipped/green (measured:
+  # 108-Plaza/note-front-end-main run 37405196163, changes=cancelled test=cancelled).
+  # A FAILED `changes` job leaves skip_build empty => the full api job runs.
+  changes:
+    name: changes
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 10
+    timeout-minutes: 5
+    outputs:
+      skip_build: ${{ steps.filter.outputs.skip_build }}
+      packages: ${{ steps.filter.outputs.packages }}
+      run_tests: ${{ steps.filter.outputs.run_tests }}
+      guards: ${{ steps.filter.outputs.guards }}
+      device_agent: ${{ steps.filter.outputs.device_agent }}
+      release_check: ${{ steps.filter.outputs.release_check }}
+      runs_on: ${{ steps.pool.outputs.runs_on }}
+      cargo_jobs: ${{ steps.pool.outputs.cargo_jobs }}
+      test_packages: ${{ steps.since.outputs.test_packages }}
+      test_filter: ${{ steps.since.outputs.test_filter }}
+      test_matrix: ${{ steps.since.outputs.test_matrix }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # fmt-included.sh diffs against the base commit.
           fetch-depth: 0
 
-      - name: which Rust
+      # The heavy `test` job runs on Linux runners (#2574, #3072). GitHub hands each build to whichever is idle.
+      # cargo-jobs.sh then sizes compile jobs to that machine's free cores.
+      # If this step does not run, `test` falls back to the Linux pool with 12 jobs.
+      - name: Select runner pool
+        id: pool
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          bash .github/scripts/select-pool.test.sh
+          bash .github/scripts/select-pool.sh >> "$GITHUB_OUTPUT"
+
+      - name: Self-test should-build
+        run: bash .github/scripts/should-build.test.sh
+
+      - name: Self-test api-test-plan
+        run: bash .github/scripts/api-test-plan.test.sh
+
+      - name: Self-test api-ci-plan
+        run: bash .github/scripts/api-ci-plan.test.sh
+
+      - name: Self-test api-rerun-filter
+        run: |
+          bash .github/scripts/api-rerun-filter.test.sh
+          bash .github/scripts/api-rerun-since-last.test.sh
+          bash .github/scripts/api-partition-plan.test.sh
+          bash .github/scripts/api-failed-from-log.test.sh
+
+      - name: Self-test main-push-base
+        run: bash .github/scripts/main-push-base.test.sh
+
+      - name: Self-test migration-order
+        run: bash .github/scripts/migration-order.test.sh
+
+      - name: Self-test migration-slot
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base_ref="${PR_BASE_REF:-${GITHUB_BASE_REF:-main}}"
+            if [ -n "$base_ref" ] && git rev-parse --verify "origin/$base_ref" >/dev/null 2>&1; then
+              BASE=$(git merge-base "origin/$base_ref" "$PR_HEAD" 2>/dev/null || echo "$PR_BASE")
+            elif [ -n "$base_ref" ] && git rev-parse --verify "$base_ref" >/dev/null 2>&1; then
+              BASE=$(git merge-base "$base_ref" "$PR_HEAD" 2>/dev/null || echo "$PR_BASE")
+            else
+              BASE="$PR_BASE"
+            fi
+            HEAD="$PR_HEAD"
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
+            BASE=$(bash .github/scripts/main-push-base.sh api "$PUSH_AFTER" 2>/dev/null || true)
+            HEAD="$PUSH_AFTER"
+          else
+            BASE="$PUSH_BEFORE"
+            HEAD="$PUSH_AFTER"
+          fi
+          if [ -n "$BASE" ] && [ -n "$HEAD" ]; then
+            if ! git diff --name-only "$BASE" "$HEAD" -- 'scripts/migration-slot*' '.github/scripts/migration-order*' 2>/dev/null | grep -q .; then
+              echo "migration-slot: no changes to migration-slot or migration-order; skipping self-test"
+              exit 0
+            fi
+          fi
+          bash scripts/migration-slot.test.sh
+
+      - name: Check changed files
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+          REF: ${{ github.ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          DISPATCH_PACKAGES: ${{ inputs.packages }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base_ref="${PR_BASE_REF:-${GITHUB_BASE_REF:-main}}"
+            if [ -n "$base_ref" ] && git rev-parse --verify "origin/$base_ref" >/dev/null 2>&1; then
+              BASE=$(git merge-base "origin/$base_ref" "$PR_HEAD" 2>/dev/null || echo "$PR_BASE")
+            elif [ -n "$base_ref" ] && git rev-parse --verify "$base_ref" >/dev/null 2>&1; then
+              BASE=$(git merge-base "$base_ref" "$PR_HEAD" 2>/dev/null || echo "$PR_BASE")
+            else
+              BASE="$PR_BASE"
+            fi
+            HEAD="$PR_HEAD"
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
+            BASE=$(bash .github/scripts/main-push-base.sh api "$PUSH_AFTER" 2>/dev/null || true)
+            HEAD="$PUSH_AFTER"
+          else
+            BASE="$PUSH_BEFORE"
+            HEAD="$PUSH_AFTER"
+          fi
+
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ] && [ -z "$BASE" ]; then
+            echo "No successful ancestor run on main found — running full build."
+            skip_build=false
+          else
+            should_build_api=$(bash .github/scripts/should-build.sh api .github/workflows/api.yml "$EVENT_NAME" "$BASE" "$HEAD")
+            should_build_web=$(bash .github/scripts/should-build.sh --pathspec "web/pages/ web/vite.config.ts web/package.json web/package-lock.json api/web/forms/ web/src/shared/api/generated/" .github/workflows/api.yml "$EVENT_NAME" "$BASE" "$HEAD")
+            echo "should_build_api=$should_build_api should_build_web=$should_build_web"
+            if [ "$should_build_api" = "true" ] || [ "$should_build_web" = "true" ]; then
+              skip_build=false
+            else
+              skip_build=true
+            fi
+          fi
+          echo "skip_build=$skip_build" >> "$GITHUB_OUTPUT"
+
+          if [ -d "$HOME/.cargo/bin" ]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          CHANGED_FILE=$(mktemp)
+          METADATA_FILE=$(mktemp)
+          if [ -z "${BASE:-}" ] || [ -z "${HEAD:-}" ] || ! git diff --name-only "$BASE...$HEAD" > "$CHANGED_FILE" 2>/dev/null; then
+            rm -f "$CHANGED_FILE"
+          fi
+          if ! cargo metadata --format-version 1 --no-deps --manifest-path api/Cargo.toml > "$METADATA_FILE" 2>/dev/null; then
+            rm -f "$METADATA_FILE"
+          fi
+          plan_out=$(bash .github/scripts/api-ci-plan.sh "$EVENT_NAME" "${HEAD_REF:-}" "$CHANGED_FILE" "$METADATA_FILE")
+          rm -f "$CHANGED_FILE" "$METADATA_FILE"
+          printf '%s\n' "$plan_out" >> "$GITHUB_OUTPUT"
+          printf 'skip_build=%s\n%s\n' "$skip_build" "$plan_out"
+
+      - name: Start from the last run of this branch
+        id: since
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          GH_TOKEN: ${{ github.token }}
+          PACKAGES: ${{ steps.filter.outputs.packages }}
+          RUN_TESTS: ${{ steps.filter.outputs.run_tests }}
+        run: |
+          PARTITIONS=4
+          RUN_TESTS="$RUN_TESTS" PARTITIONS="$PARTITIONS" RUN_ID="$RUN_ID" RUN_ATTEMPT="$RUN_ATTEMPT" \
+            bash .github/scripts/api-partition-plan.sh >> "$GITHUB_OUTPUT"
+
+          plan() {
+            echo "test plan: $1"
+            { echo "test_packages=$PACKAGES"; echo "test_filter="; } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          if [ "$EVENT_NAME" != "pull_request" ] || [ "$RUN_TESTS" != "true" ]; then
+            plan "today's plan ($EVENT_NAME, run_tests=$RUN_TESTS)"
+          fi
+
+          if [ -d "$HOME/.cargo/bin" ]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          prev_line=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/api.yml/runs?event=pull_request&status=completed&per_page=30&branch=$HEAD_REF" \
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID and .head_repository.full_name == \"$GITHUB_REPOSITORY\" and (.conclusion == \"success\" or .conclusion == \"failure\"))][0] | if . then \"\(.id) \(.head_sha)\" else empty end" 2>/dev/null) || prev_line=""
+          read -r prev prev_sha <<< "$prev_line"
+          if [ -z "${prev:-}" ] || [ -z "${prev_sha:-}" ]; then
+            plan "fallback: no earlier finished run of $HEAD_REF"
+          fi
+
+          job_ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$prev/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.name | startswith("test ("))] | if length > 0 and all(.conclusion == "success" or .conclusion == "failure") and all((.steps // []) | all(.name != "Wait for merge turn (ci:go)" or .conclusion == "skipped")) then .[].id else empty end' 2>/dev/null) || job_ids=""
+          # A run whose partitions stopped at the ci:go merge-turn gate tested nothing => full plan.
+          [ -n "$job_ids" ] || plan "fallback: run $prev has no completed test partition jobs"
+
+          FAILED_LIST=$(mktemp)
+          RAW_LIST=$(mktemp)
+          for jid in $job_ids; do
+            LOG_FILE=$(mktemp)
+            if ! gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$jid/logs" --allow-escape-sequences > "$LOG_FILE" 2>/dev/null; then
+              rm -f "$LOG_FILE" "$FAILED_LIST" "$RAW_LIST"
+              plan "fallback: log of job $jid in run $prev could not be read"
+            fi
+            bash .github/scripts/api-failed-from-log.sh < "$LOG_FILE" >> "$RAW_LIST"
+            rm -f "$LOG_FILE"
+          done
+          awk '!seen[$0]++' "$RAW_LIST" > "$FAILED_LIST"
+          rm -f "$RAW_LIST"
+
+          git cat-file -e "$prev_sha^{commit}" 2>/dev/null || git fetch -q --no-tags origin "$prev_sha" 2>/dev/null \
+            || { rm -f "$FAILED_LIST"; plan "fallback: commit $prev_sha tested by run $prev is not fetchable"; }
+
+          CHANGED_FILE=$(mktemp)
+          METADATA_FILE=$(mktemp)
+          git diff --name-only "$prev_sha" HEAD > "$CHANGED_FILE"
+          cargo metadata --format-version 1 --no-deps --manifest-path api/Cargo.toml > "$METADATA_FILE" 2>/dev/null \
+            || { rm -f "$FAILED_LIST" "$CHANGED_FILE" "$METADATA_FILE"; plan "fallback: cargo metadata failed"; }
+          diff_packages=$(bash .github/scripts/api-test-plan.sh "$CHANGED_FILE" "$METADATA_FILE")
+          out=$(bash .github/scripts/api-rerun-filter.sh --since-last "$FAILED_LIST" "$diff_packages")
+          echo "run $prev tested $prev_sha; changed since: $(wc -l < "$CHANGED_FILE") files => [$diff_packages]"
+          rm -f "$FAILED_LIST" "$CHANGED_FILE" "$METADATA_FILE"
+          printf '%s\n' "$out"
+          case "$out" in
+            mode=since-last*) ;;
+            *) plan "fallback: the report of run $prev could not be used" ;;
+          esac
+          {
+            echo "test_packages=$(printf '%s\n' "$out" | sed -n 's/^packages=//p')"
+            echo "test_filter=$(printf '%s\n' "$out" | sed -n 's/^filter=//p')"
+          } >> "$GITHUB_OUTPUT"
+          echo "test plan: since run $prev"
+
+  test:
+    name: test (${{ matrix.partition }}/${{ matrix.total }})
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_build != 'true') }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.test_matrix || '{"include":[{"partition":1,"total":1,"runs_on":["self-hosted","heavy-build"]}]}') }}
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 90
+    env:
+      # Ceiling from select-pool.sh; the "Set cargo jobs" step lowers it to this machine's free cores (#2574).
+      CARGO_JOBS_CAP: ${{ needs.changes.outputs.cargo_jobs || 12 }}
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.SHARED_CRATES_TOKEN }}@github.com/.insteadOf
+      GIT_CONFIG_VALUE_0: https://github.com/
+    steps:
+      - name: Wait for merge turn (ci:go)
+        if: ${{ github.event_name == 'pull_request' && github.repository == '108-Plaza/xchange' && !contains(github.event.pull_request.labels.*.name, 'ci:go') }}
+        run: |
+          echo "::error::Not this PR's merge turn yet - add the ci:go label, then update-branch (or close+reopen) to run CI"
+          exit 1
+
+      - name: Refuse to report green when changes did not succeed
+        if: ${{ needs.changes.result != 'success' }}
+        run: |
+          echo "changes did not succeed: ${{ needs.changes.result }}"
+          exit 1
+
+      - name: Refuse to report green when the run was cancelled
+        if: cancelled()
+        run: exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check migration order
+        if: github.event_name == 'pull_request' && matrix.partition == 1
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: bash .github/scripts/migration-order.sh "origin/${{ github.base_ref }}" "${{ github.event.pull_request.head.sha }}"
+
+      - name: Self-test should-build
+        if: matrix.partition == 1
+        run: bash .github/scripts/should-build.test.sh
+
+      - name: Self-test api-test-plan
+        if: matrix.partition == 1
+        run: bash .github/scripts/api-test-plan.test.sh
+
+      - name: Self-test pg-sweep-stale
+        if: matrix.partition == 1
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          bash .github/scripts/pg-sweep-stale.test.sh
+          bash .github/scripts/pg-sweep-stale-foreign.test.sh
+
+      - name: Start postgres (per run)
+        if: needs.changes.outputs.run_tests == 'true' || (matrix.partition == 1 && needs.changes.outputs.guards == 'true')
+        env:
+          LC_ALL: C
+        run: |
+          # Postgres >= 16 on the host (macOS Homebrew or Linux).
+          PGBIN=
+          for v in 17 16; do
+            if [ -x "/opt/homebrew/opt/postgresql@$v/bin/pg_ctl" ]; then PGBIN="/opt/homebrew/opt/postgresql@$v/bin"; break; fi
+            if [ -x "/usr/lib/postgresql/$v/bin/pg_ctl" ]; then PGBIN="/usr/lib/postgresql/$v/bin"; break; fi
+          done
+          if [ -z "$PGBIN" ] && command -v pg_ctl >/dev/null; then
+            major=$(pg_ctl --version | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+            if [ "$major" -ge 16 ]; then PGBIN=$(dirname "$(command -v pg_ctl)"); fi
+          fi
+
+          PGBIN="$PGBIN" bash .github/scripts/pg-sweep-stale.sh || true
+
+          PGPORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+
+          if [ -n "$PGBIN" ]; then
+            # Short path under /tmp: the unix socket path must stay under macOS's 104-byte limit.
+            PGROOT=$(mktemp -d /tmp/xcpg.XXXXXX)
+            printf '%s\n' "$RUNNER_NAME" > "$PGROOT/runner"
+            {
+              echo "XC_PGBIN=$PGBIN"
+              echo "XC_PGROOT=$PGROOT"
+              echo "XC_PGPORT=$PGPORT"
+              echo "TEST_DATABASE_URL=postgres://postgres@127.0.0.1:$PGPORT/xchange_test"
+            } >> "$GITHUB_ENV"
+            # --locale=C: byte-order collation, the same as the musl-based postgres:16-alpine image.
+            "$PGBIN/initdb" -D "$PGROOT/data" -U postgres --auth=trust --encoding=UTF8 --locale=C >/dev/null
+            "$PGBIN/pg_ctl" -D "$PGROOT/data" -l "$PGROOT/log" -w -t 60 start \
+              -o "-p $PGPORT -k $PGROOT -c listen_addresses=127.0.0.1 -c max_connections=300 -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_locks_per_transaction=512"
+            "$PGBIN/createdb" -h 127.0.0.1 -p "$PGPORT" -U postgres xchange_test
+            "$PGBIN/psql" -h 127.0.0.1 -p "$PGPORT" -U postgres -d xchange_test -tAc 'SELECT version()'
+          else
+            # Fallback when runner has no postgres >= 16: start docker postgres:17
+            CONTAINER_NAME="xcpg-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-p${{ matrix.partition }}"
+            {
+              echo "XC_CONTAINER=$CONTAINER_NAME"
+              echo "XC_PGPORT=$PGPORT"
+              echo "TEST_DATABASE_URL=postgres://postgres@127.0.0.1:$PGPORT/xchange_test"
+            } >> "$GITHUB_ENV"
+            echo "no postgres >= 16 on runner $RUNNER_NAME; starting docker postgres:17 (container: $CONTAINER_NAME) on port $PGPORT"
+            docker run --rm -d \
+              --name "$CONTAINER_NAME" \
+              --label "xc.runner=${RUNNER_NAME}" \
+              -p "127.0.0.1:$PGPORT:5432" \
+              -e POSTGRES_PASSWORD=pg \
+              -e POSTGRES_HOST_AUTH_METHOD=trust \
+              -e POSTGRES_DB=xchange_test \
+              postgres:17
+
+            # Find host pg_isready if available
+            PG_ISREADY_BIN=
+            if command -v pg_isready >/dev/null 2>&1; then
+              PG_ISREADY_BIN="$(command -v pg_isready)"
+            else
+              for p in /opt/homebrew/opt/libpq/bin/pg_isready /opt/homebrew/bin/pg_isready /usr/lib/postgresql/*/bin/pg_isready; do
+                if [ -x "$p" ]; then
+                  PG_ISREADY_BIN="$p"
+                  break
+                fi
+              done
+            fi
+
+            READY=0
+            echo "Waiting for postgres to become ready on 127.0.0.1:$PGPORT..."
+            for attempt in $(seq 1 60); do
+              if [ -f "$HOME/.colima/_lima/colima/ssh.config" ]; then
+                COLIMA_PORT=$(awk '$1 == "Port" {print $2; exit}' "$HOME/.colima/_lima/colima/ssh.config")
+                if [ -n "$COLIMA_PORT" ]; then
+                  ssh -F "$HOME/.colima/_lima/colima/ssh.config" -p "$COLIMA_PORT" -T -O forward -L "127.0.0.1:$PGPORT:127.0.0.1:$PGPORT" lima-colima 2>/dev/null || true
+                fi
+              fi
+              if [ -n "$PG_ISREADY_BIN" ]; then
+                if "$PG_ISREADY_BIN" -h 127.0.0.1 -p "$PGPORT" -U postgres >/dev/null 2>&1; then
+                  READY=1
+                  break
+                fi
+              elif python3 -c "import socket; s=socket.create_connection(('127.0.0.1', $PGPORT), timeout=1); s.close()" >/dev/null 2>&1; then
+                READY=1
+                break
+              fi
+              sleep 1
+            done
+
+            if [ "$READY" -ne 1 ]; then
+              echo "::error::Postgres container did not become ready on 127.0.0.1:$PGPORT after 60 seconds"
+              exit 1
+            fi
+
+            echo "Postgres is ready on 127.0.0.1:$PGPORT"
+            docker exec "$CONTAINER_NAME" psql -U postgres -d xchange_test -tAc 'SELECT version()'
+          fi
+
+      - name: Verify rustc 1.98.1
         working-directory: api
         run: |
           if [ -d "$HOME/.cargo/bin" ]; then
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
           rustup show active-toolchain || true
           rustc --version
+          VERSION=$(rustc --version | head -n 1)
+          if ! echo "$VERSION" | grep -qE '^rustc 1\.98\.1(\s|$)'; then
+            echo "::error::rustc version must be 1.98.1, but found: $VERSION"
+            exit 1
+          fi
 
-      # rustfmt comes from api/rust-toolchain.toml.
+      - name: Set cargo jobs from this machine's free cores
+        run: |
+          bash .github/scripts/cargo-jobs.test.sh
+          jobs=$(bash .github/scripts/cargo-jobs.sh "$CARGO_JOBS_CAP")
+          echo "cargo jobs: $jobs (cap $CARGO_JOBS_CAP) on $RUNNER_NAME"
+          echo "CARGO_BUILD_JOBS=$jobs" >> "$GITHUB_ENV"
+
       - name: Check formatting
+        if: matrix.partition == 1
         working-directory: api
         run: cargo fmt --all --check
 
-      # `cargo fmt` does not reach files pulled in by include!(concat!(env!("OUT_DIR"), ...)) (#1474).
+      - name: Self-test fmt-included
+        if: matrix.partition == 1
+        env:
+          XC_TEST_TMP: ${{ runner.temp }}
+        run: |
+          bash scripts/fmt-included.test.sh
+          bash scripts/fmt-included-tests.test.sh
+
       - name: Check included module formatting
+        if: matrix.partition == 1
         run: |
           case "${{ github.event_name }}" in
             pull_request)
@@ -61,3 +486,301 @@ jobs:
               echo "Skipping fmt-included check on event '${{ github.event_name }}' (no base ref)"
               ;;
           esac
+
+      - name: Clippy
+        if: matrix.partition == 1 && needs.changes.outputs.packages != ''
+        working-directory: api
+        run: cargo clippy ${{ needs.changes.outputs.packages }} --all-targets -- -D warnings
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: "Web screens: build"
+        if: needs.changes.outputs.release_check == 'true'
+        run: |
+          npm --prefix web ci --no-audit --no-fund
+          npm --prefix web run build
+
+      - name: Install cargo-nextest
+        if: needs.changes.outputs.run_tests == 'true' || (matrix.partition == 1 && needs.changes.outputs.guards == 'true')
+        working-directory: api
+        run: |
+          VERSION="0.9.137"
+          TOOL_CACHE="${RUNNER_TOOL_CACHE:-$HOME/.cache}"
+          ROOT="$TOOL_CACHE/xchange-cargo-nextest-$VERSION"
+          BIN="$ROOT/bin/cargo-nextest"
+          if [ ! -x "$BIN" ]; then
+            CARGO_TARGET_DIR="$ROOT/target" cargo install cargo-nextest --version "$VERSION" --locked --root "$ROOT"
+            rm -rf "$ROOT/target"
+          fi
+          echo "$ROOT/bin" >> "$GITHUB_PATH"
+          "$BIN" nextest --version
+
+      - name: Read failed tests from previous attempt log (re-run)
+        if: needs.changes.outputs.run_tests == 'true' && github.run_attempt > 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          PARTITION_K: ${{ matrix.partition }}
+          PARTITION_N: ${{ matrix.total }}
+        run: |
+          PREV_ATTEMPT=$(( RUN_ATTEMPT - 1 ))
+          mkdir -p api/target/nextest/prev
+          rm -f api/target/nextest/prev/failed-tests.txt
+          prev_job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$PREV_ATTEMPT/jobs?per_page=100" \
+            --jq "[.jobs[] | select(.name | startswith(\"test ($PARTITION_K/$PARTITION_N\"))][0].id // empty" 2>/dev/null) || prev_job=""
+          if [ -n "$prev_job" ]; then
+            RAW_LOG=$(mktemp)
+            if gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$prev_job/logs" --allow-escape-sequences > "$RAW_LOG" 2>/dev/null; then
+              bash .github/scripts/api-failed-from-log.sh < "$RAW_LOG" > api/target/nextest/prev/failed-tests.txt
+            fi
+            rm -f "$RAW_LOG"
+          fi
+
+      - name: Test
+        if: needs.changes.outputs.run_tests == 'true'   # github.event_name != 'pull_request' (except batch/merge-*; owner 2026-10-17)
+        working-directory: api
+        env:
+          TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ env.XC_PGPORT }}/xchange_test
+          XC_REQUIRE_WEB_DIST: 1
+          PACKAGES: ${{ needs.changes.outputs.test_packages }}
+          SINCE_FILTER: ${{ needs.changes.outputs.test_filter }}
+          DISPATCH_FILTER: ${{ inputs.filter }}
+          PARTITION: hash:${{ matrix.partition }}/${{ matrix.total }}
+          CACHE_KEY: p${{ matrix.partition }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          if [ -z "$PACKAGES" ]; then
+            echo "Skipping test step: packages is empty (no Rust packages affected)"
+            exit 0
+          fi
+          CACHE_DIR="${RUNNER_TOOL_CACHE:-$HOME/.cache}/xchange-rerun/${RUN_ID:-local}"
+          PREV_ATTEMPT=$(( ${RUN_ATTEMPT:-1} - 1 ))
+          PREV_REPORT=""
+          for candidate in \
+            "target/nextest/prev/failed-tests.txt" \
+            "target/nextest/prev/junit.xml" \
+            "$CACHE_DIR/$CACHE_KEY-attempt-${PREV_ATTEMPT}-junit.xml"; do
+            if [ -r "$candidate" ]; then
+              PREV_REPORT="$candidate"
+              break
+            fi
+          done
+          NEXTEST_ARGS=$(bash ../.github/scripts/api-rerun-filter.sh "$PACKAGES" "${RUN_ATTEMPT:-1}" "$PREV_REPORT")
+          echo "nextest args: $NEXTEST_ARGS --partition $PARTITION"
+          rc=0
+          # shellcheck disable=SC2086
+          if [[ "$NEXTEST_ARGS" == *" -E '"*"'" ]]; then
+            pkg_part="${NEXTEST_ARGS%% -E \'*}"
+            filter_part="${NEXTEST_ARGS#* -E \'}"
+            filter_part="${filter_part%\'}"
+            cargo nextest run --profile ci $pkg_part -E "$filter_part" --partition "$PARTITION" --no-tests=pass --no-fail-fast || rc=$?
+          elif [ "${RUN_ATTEMPT:-1}" -le 1 ] && [ -n "${DISPATCH_FILTER:-}" ]; then
+            echo "dispatch filter: -E '$DISPATCH_FILTER'"
+            cargo nextest run --profile ci $NEXTEST_ARGS -E "$DISPATCH_FILTER" --partition "$PARTITION" --no-tests=pass --no-fail-fast || rc=$?
+          elif [ -n "$SINCE_FILTER" ]; then
+            echo "starting from the last run: -E '$SINCE_FILTER'"
+            cargo nextest run --profile ci $NEXTEST_ARGS -E "$SINCE_FILTER" --partition "$PARTITION" --no-tests=pass --no-fail-fast || rc=$?
+          else
+            cargo nextest run --profile ci $NEXTEST_ARGS --partition "$PARTITION" --no-tests=pass --no-fail-fast || rc=$?
+          fi
+          if [ -r "target/nextest/ci/junit.xml" ]; then
+            mkdir -p "$CACHE_DIR"
+            cp "target/nextest/ci/junit.xml" "$CACHE_DIR/$CACHE_KEY-attempt-${RUN_ATTEMPT:-1}-junit.xml"
+          fi
+          exit "$rc"
+
+      - name: Guard tests
+        if: matrix.partition == 1 && needs.changes.outputs.guards == 'true'
+        working-directory: api
+        env:
+          TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ env.XC_PGPORT }}/xchange_test
+          XC_REQUIRE_WEB_DIST: 1
+        run: |
+          pkgs=()
+          expr=""
+          while read -r pkg bin; do
+            case "$pkg" in ''|'#'*) continue ;; esac
+            case " ${pkgs[*]:-} " in *" -p $pkg "*) ;; *) pkgs+=("-p" "$pkg") ;; esac
+            clause="(package(=${pkg}) & kind(test) & test(/^${bin}::/))"
+            if [ -z "$expr" ]; then
+              expr="$clause"
+            else
+              expr="$expr | $clause"
+            fi
+          done < ../.github/scripts/api-guard-tests.txt
+          echo "Running guard tests: ${pkgs[*]} -E '$expr'"
+          cargo nextest run "${pkgs[@]}" -E "$expr" --no-fail-fast
+
+      # The form helper is TypeScript under api/web/forms (#378). The server embeds the built
+      # api/static/xc-forms.js, so this fails when that file is not the build of its source.
+      - name: Form helper typecheck and build check
+        if: matrix.partition == 1
+        run: |
+          npm --prefix api/web/forms ci --no-audit --no-fund
+          npm --prefix api/web/forms run check
+
+      - name: Form validation JS tests
+        if: matrix.partition == 1 && (github.event_name != 'pull_request' || (startsWith(github.head_ref, 'feat/') && github.base_ref == 'main'))   # owner 2026-10-17 (main only) + 2026-11-07 (#564: also feat/* → main)
+        run: node --test api/tests/js/*.test.mjs
+
+      - name: "Release check refuses no screens"
+        if: matrix.partition == 1 && needs.changes.outputs.release_check == 'true'
+        working-directory: api
+        run: cargo check --release --locked
+
+      - name: Dependency policy
+        if: matrix.partition == 1
+        working-directory: api
+        run: |
+          VERSION="0.19.9"
+          TOOL_CACHE="${RUNNER_TOOL_CACHE:-$HOME/.cache}"
+          ROOT="$TOOL_CACHE/xchange-cargo-deny-$VERSION"
+          BIN="$ROOT/bin/cargo-deny"
+          if [ ! -x "$BIN" ] || [ "$("$BIN" --version 2>/dev/null)" != "cargo-deny $VERSION" ]; then
+            CARGO_TARGET_DIR="$ROOT/target" cargo install cargo-deny --version "$VERSION" --locked --root "$ROOT"
+            rm -rf "$ROOT/target"
+          fi
+          "$BIN" check
+
+      - name: Stop postgres and remove its data
+        if: always() && (needs.changes.outputs.run_tests == 'true' || (matrix.partition == 1 && needs.changes.outputs.guards == 'true'))
+        run: |
+          if [ -n "${XC_PGROOT:-}" ] && [ -d "$XC_PGROOT" ]; then
+            if [ -n "${XC_PGBIN:-}" ] && [ -x "$XC_PGBIN/pg_ctl" ]; then
+              "$XC_PGBIN/pg_ctl" -D "$XC_PGROOT/data" -m immediate stop || true
+            fi
+            rm -rf "$XC_PGROOT"
+          fi
+          if [ -n "${XC_CONTAINER:-}" ]; then
+            echo "Stopping container $XC_CONTAINER..."
+            docker stop "$XC_CONTAINER" || true
+          fi
+
+  device-agent-linux:
+    name: device-agent-linux
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.skip_build != 'true' && needs.changes.outputs.device_agent == 'true')) }}
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: 12
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.SHARED_CRATES_TOKEN }}@github.com/.insteadOf
+      GIT_CONFIG_VALUE_0: https://github.com/
+    steps:
+      - name: Wait for merge turn (ci:go)
+        if: ${{ github.event_name == 'pull_request' && github.repository == '108-Plaza/xchange' && !contains(github.event.pull_request.labels.*.name, 'ci:go') }}
+        run: |
+          echo "::error::Not this PR's merge turn yet - add the ci:go label, then update-branch (or close+reopen) to run CI"
+          exit 1
+
+      - name: Refuse to report green when changes did not succeed
+        if: ${{ needs.changes.result != 'success' }}
+        run: |
+          echo "changes did not succeed: ${{ needs.changes.result }}"
+          exit 1
+
+      - name: Refuse to report green when the run was cancelled
+        if: cancelled()
+        run: exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify rustc 1.98.1
+        working-directory: api
+        run: |
+          if [ -d "$HOME/.cargo/bin" ]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup show active-toolchain || true
+          rustc --version
+          VERSION=$(rustc --version | head -n 1)
+          if ! echo "$VERSION" | grep -qE '^rustc 1\.98\.1(\s|$)'; then
+            echo "::error::rustc version must be 1.98.1, but found: $VERSION"
+            exit 1
+          fi
+
+      - name: Clippy
+        working-directory: api
+        run: cargo clippy -p xc-device-agent --all-targets -- -D warnings
+
+      - name: Install cargo-nextest
+        if: needs.changes.outputs.run_tests == 'true'
+        working-directory: api
+        run: |
+          VERSION="0.9.137"
+          TOOL_CACHE="${RUNNER_TOOL_CACHE:-$HOME/.cache}"
+          ROOT="$TOOL_CACHE/xchange-cargo-nextest-$VERSION"
+          BIN="$ROOT/bin/cargo-nextest"
+          if [ ! -x "$BIN" ]; then
+            CARGO_TARGET_DIR="$ROOT/target" cargo install cargo-nextest --version "$VERSION" --locked --root "$ROOT"
+            rm -rf "$ROOT/target"
+          fi
+          echo "$ROOT/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        if: needs.changes.outputs.run_tests == 'true'
+        working-directory: api
+        run: cargo nextest run -p xc-device-agent
+
+  api:
+    name: api
+    needs: [changes, test, device-agent-linux]
+    if: ${{ always() }}
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 5
+    steps:
+      - name: Refuse to report green when the run was cancelled
+        if: cancelled()
+        run: |
+          echo "::error::Workflow was cancelled"
+          exit 1
+
+      - name: Aggregate status
+        run: |
+          echo "changes result: ${{ needs.changes.result }}"
+          echo "changes skip_build: ${{ needs.changes.outputs.skip_build }}"
+          echo "test result: ${{ needs.test.result }}"
+          echo "device-agent-linux result: ${{ needs['device-agent-linux'].result }}"
+
+          if [ "${{ needs.changes.result }}" = "cancelled" ] || [ "${{ needs.test.result }}" = "cancelled" ] || [ "${{ needs['device-agent-linux'].result }}" = "cancelled" ]; then
+            echo "::error::Dependency was cancelled"
+            exit 1
+          fi
+
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "::error::changes job did not succeed: ${{ needs.changes.result }}"
+            exit 1
+          fi
+
+          if [ "${{ needs.changes.outputs.skip_build }}" = "true" ]; then
+            echo "Docs-only change: test partitions were skipped; reporting success."
+            exit 0
+          fi
+
+          if [ "${{ needs.test.result }}" != "success" ] && [ "${{ needs.test.result }}" != "skipped" ]; then
+            echo "::error::One or more test partitions failed: ${{ needs.test.result }}"
+            exit 1
+          fi
+
+          if [ "${{ needs['device-agent-linux'].result }}" != "success" ] && [ "${{ needs['device-agent-linux'].result }}" != "skipped" ]; then
+            echo "::error::device-agent-linux failed: ${{ needs['device-agent-linux'].result }}"
+            exit 1
+          fi
+
+          echo "All test partitions succeeded."
