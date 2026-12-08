@@ -1,0 +1,128 @@
+# Weekly dependency CVE scan: the one CI job that is not a format check.
+#
+# CI runs no tests (owner 2026-12-08: "ดังนั้นควร ตัด test ออกจาก ci ทั้งหมด" · "ทุก repos"), but this
+# scan stays (owner: "Keep weekly scans only"). Unlike a test, it finds a new CVE in code nobody
+# changed: the RustSec database moves under a lockfile that does not. It runs on a schedule and by
+# hand only, never on pull_request or push, so it never blocks a merge.
+# Before this file: the `Dependency policy` step (`cargo deny check`) in api.yml's test job.
+#
+# On a finding it opens one issue per crate titled `Dependency advisory: <crate>`, or comments on
+# the open one. A scan that fails without reporting an advisory (no network, broken runner) opens
+# nothing and stays red: "could not check" is not "passed".
+name: supply-chain
+
+on:
+  schedule:
+    - cron: '0 6 * * 1' # Monday 06:00 UTC (13:00 ICT)
+  workflow_dispatch:
+
+concurrency:
+  group: supply-chain
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  scan:
+    name: dependency advisories (weekly)
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 30
+    env:
+      # The dependency graph has git deps on a PRIVATE 108-Plaza repo, so cargo-deny's metadata run
+      # needs the same PAT as the build (repo secret SHARED_CRATES_TOKEN). GIT_CONFIG_* keeps the
+      # token out of any file on the persistent self-hosted runner.
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.SHARED_CRATES_TOKEN }}@github.com/.insteadOf
+      GIT_CONFIG_VALUE_0: https://github.com/
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      # Installed for this job only, under the job's temp dir: nothing is installed on the runner.
+      - name: Install cargo-deny 0.19.9 for this job
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-tools/target
+        run: cargo install cargo-deny --version 0.19.9 --locked --root "$RUNNER_TEMP/cargo-tools"
+      - name: cargo deny check advisories
+        id: scan
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/cargo-tools/bin/cargo-deny" --format json check advisories 2>&1 | tee "$RUNNER_TEMP/scan.json"
+      - name: Open or update one issue per crate
+        if: failure() && steps.scan.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - "$RUNNER_TEMP/scan.json" <<'PY'
+          import json, os, subprocess, sys
+          from collections import defaultdict
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          sha = os.environ["GITHUB_SHA"][:12]
+          found = defaultdict(dict)  # crate -> {advisory id: title}
+
+          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+              line = line.strip()
+              if not line.startswith("{"):
+                  continue
+              try:
+                  doc = json.loads(line)
+              except ValueError:
+                  continue
+              if "vulnerabilities" in doc:  # cargo audit --json: one object
+                  for v in doc["vulnerabilities"].get("list") or []:
+                      a = v["advisory"]
+                      found[a["package"]][a["id"]] = a.get("title", "")
+              elif doc.get("type") == "diagnostic":  # cargo deny --format json: one line each
+                  f = doc.get("fields") or {}
+                  if f.get("severity") != "error":
+                      continue
+                  a = f.get("advisory")
+                  if a:
+                      found[a["package"]][a["id"]] = a.get("title", "")
+                  elif f.get("code") == "yanked" and f.get("graphs"):
+                      k = f["graphs"][0]["Krate"]
+                      found[k["name"]]["yanked"] = f"version {k['version']} is yanked"
+
+          if not found:
+              print("::error::The scan failed without reporting an advisory, so no issue was opened. Read the scan step's log.")
+              sys.exit(1)
+
+          def gh(*args):
+              r = subprocess.run(["gh", *args], capture_output=True, text=True)
+              if r.returncode != 0:
+                  sys.exit(f"gh {args[0]} {args[1]} failed: {r.stderr.strip()}")
+              return r.stdout
+
+          for crate in sorted(found):
+              title = f"Dependency advisory: {crate}"
+              items = [
+                  f"- [{i}](https://rustsec.org/advisories/{i}.html) {t}" if i.startswith("RUSTSEC-") else f"- {t}"
+                  for i, t in sorted(found[crate].items())
+              ]
+              body = "\n".join([
+                  "> bot: weekly dependency scan (`.github/workflows/supply-chain.yml`)",
+                  "",
+                  f"The scan of `{sha}` reports `{crate}`:",
+                  "",
+                  *items,
+                  "",
+                  f"Run: {run_url}",
+                  "",
+                  "Fix it by updating the dependency in a PR. An ignore entry needs a written reason.",
+              ])
+              hits = json.loads(gh("issue", "list", "-R", repo, "--state", "open", "--limit", "50",
+                                   "--search", f'"{title}" in:title', "--json", "number,title"))
+              same = [h["number"] for h in hits if h["title"] == title]
+              if same:
+                  gh("issue", "comment", str(same[0]), "-R", repo, "--body", body)
+                  print(f"commented on #{same[0]}: {title}")
+              else:
+                  print(gh("issue", "create", "-R", repo, "--title", title, "--body", body).strip())
+          PY
